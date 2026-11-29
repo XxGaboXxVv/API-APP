@@ -2118,6 +2118,7 @@ SELECT
   i.NOMBRE_INSTALACION, 
   e.DESCRIPCION, 
   r.HORA_FECHA, 
+  r.HORA_FIN,
   r.TIPO_EVENTO
   FROM 
   TBL_RESERVAS r
@@ -2271,10 +2272,13 @@ app.get("/consulta_reservaciones_futuras", async (req, res) => {
       SELECT 
           r.ID_RESERVA, 
           r.ID_PERSONA, 
+          r.ID_INSTALACION,
+          r.ID_ESTADO_RESERVA,
           i.NOMBRE_INSTALACION, 
           e.DESCRIPCION AS ESTADO_RESERVA, 
           r.TIPO_EVENTO, 
-          r.HORA_FECHA
+          r.HORA_FECHA,
+          r.HORA_FIN
       FROM 
           TBL_RESERVAS r
       JOIN 
@@ -2441,7 +2445,7 @@ app.get("/consultar_familia", async (req, res) => {
 
 //********** Insertar Reserva *****
 app.post("/nueva_reserva", async (req, res) => {
-  const { usuarioId, nombreInstalacion, tipoEvento, horaFecha } = req.body;
+  const { usuarioId, nombreInstalacion, tipoEvento, horaFecha, horaFin } = req.body;
   let connection;
   try {
     connection = await mysqlPool.getConnection();
@@ -2512,39 +2516,58 @@ app.post("/nueva_reserva", async (req, res) => {
 
     const ID_INSTALACION = instalacionResults[0].ID_INSTALACION;
 
-    const horaFechaYMDHM = moment
-      .tz(horaFecha, "DD-MM-YYYY HH:mm", "America/Tegucigalpa")
-      .format("YYYY-MM-DD HH:mm:ss");
-
-    // const horaFechaYMDHM = moment(horaFecha, 'DD-MM-YYYY HH:mm').format('YYYY-MM-DD HH:mm:ss');
-
-    // Determinar el día de la semana
-    const diaSemana = new Date(horaFechaYMDHM).getDay();
-    let jornada = "";
-
-    // Determinar si la reserva es por la mañana o la tarde
-    const horaReserva = new Date(horaFechaYMDHM).getHours();
-
-    if (horaReserva < 13) {
-      jornada =
-        diaSemana >= 1 && diaSemana <= 5
-          ? "HORARIO_LUNES_VIERNES_MANAÑA"
-          : diaSemana === 6
-          ? "HORARIO_SABADO_MANAÑA"
-          : "HORARIO_DOMINGO_MANAÑA";
-    } else {
-      jornada =
-        diaSemana >= 1 && diaSemana <= 5
-          ? "HORARIO_LUNES_VIERNES_TARDE"
-          : diaSemana === 6
-          ? "HORARIO_SABADO_TARDE"
-          : "HORARIO_DOMINGO_TARDE";
+    const horaInicioMoment = moment.tz(horaFecha, "DD-MM-YYYY HH:mm", "America/Tegucigalpa");
+    if (!horaInicioMoment.isValid()) {
+      return res.status(400).json({ error: "Formato de fecha y hora de inicio inválido." });
     }
 
-    // Obtener los horarios permitidos para la jornada seleccionada
+    let horaFinMoment;
+    if (horaFin && String(horaFin).trim().length > 0) {
+      const horaFinStrRaw = String(horaFin).trim();
+      if (horaFinStrRaw.length <= 5 && horaFinStrRaw.includes(":")) {
+        horaFinMoment = moment.tz(
+          `${horaInicioMoment.format("DD-MM-YYYY")} ${horaFinStrRaw}`,
+          "DD-MM-YYYY HH:mm",
+          "America/Tegucigalpa"
+        );
+      } else {
+        horaFinMoment = moment.tz(horaFinStrRaw, "DD-MM-YYYY HH:mm", "America/Tegucigalpa");
+      }
+      if (!horaFinMoment.isValid()) {
+        return res.status(400).json({ error: "Formato de hora de fin inválido." });
+      }
+      if (!horaFinMoment.isAfter(horaInicioMoment)) {
+        return res.status(400).json({ error: "La hora de fin debe ser posterior a la hora de inicio." });
+      }
+      if (horaFinMoment.format("YYYY-MM-DD") !== horaInicioMoment.format("YYYY-MM-DD")) {
+        return res.status(400).json({ error: "La reservación debe iniciar y finalizar el mismo día." });
+      }
+    } else {
+      horaFinMoment = horaInicioMoment.clone().add(1, "hour");
+    }
+
+    const horaFechaYMDHM = horaInicioMoment.format("YYYY-MM-DD HH:mm:ss");
+    const horaFinYMDHM = horaFinMoment.format("YYYY-MM-DD HH:mm:ss");
+    const horaInicioHHMM = horaInicioMoment.format("HH:mm");
+    const horaFinHHMM = horaFinMoment.format("HH:mm");
+
+    const diaSemana = horaInicioMoment.day();
+    const paramManana =
+      diaSemana >= 1 && diaSemana <= 5
+        ? "HORARIO_LUNES_VIERNES_MANAÑA"
+        : diaSemana === 6
+        ? "HORARIO_SABADO_MANAÑA"
+        : "HORARIO_DOMINGO_MANAÑA";
+    const paramTarde =
+      diaSemana >= 1 && diaSemana <= 5
+        ? "HORARIO_LUNES_VIERNES_TARDE"
+        : diaSemana === 6
+        ? "HORARIO_SABADO_TARDE"
+        : "HORARIO_DOMINGO_TARDE";
+
     const [parametrosResults] = await connection.query(
-      "SELECT VALOR FROM TBL_MS_PARAMETROS WHERE PARAMETRO = ?",
-      [jornada]
+      "SELECT PARAMETRO, VALOR FROM TBL_MS_PARAMETROS WHERE PARAMETRO IN (?, ?)",
+      [paramManana, paramTarde]
     );
 
     if (!parametrosResults.length) {
@@ -2553,39 +2576,42 @@ app.post("/nueva_reserva", async (req, res) => {
         .json({ error: "No se pudo obtener el horario permitido" });
     }
 
-    const [horaInicio, horaFin] = parametrosResults[0].VALOR.split("-").map(
-      (h) => h.trim()
-    );
+    let dentroDeHorario = false;
+    const rangosPermitidos = [];
+    for (const row of parametrosResults) {
+      if (!row.VALOR || !row.VALOR.includes("-")) continue;
+      const [pInicio, pFin] = row.VALOR.split("-").map((h) => h.trim().slice(0, 5));
+      rangosPermitidos.push(`${pInicio} a ${pFin}`);
+      if (horaInicioHHMM >= pInicio && horaFinHHMM <= pFin) {
+        dentroDeHorario = true;
+      }
+    }
 
-    // Verificar si la hora solicitada está dentro del horario permitido
-    const hora = horaFechaYMDHM.split(" ")[1];
-    if (hora < horaInicio || hora > horaFin) {
+    if (!dentroDeHorario) {
       return res.status(400).json({
-        error:
-          "El horario ingresado no está permitido según los parámetros configurados",
+        error: `El rango seleccionado (${horaInicioHHMM} - ${horaFinHHMM}) no está permitido. Horarios del día: ${rangosPermitidos.join(" y ")}.`,
       });
     }
 
-    // Verificar si ya existe una reserva en el mismo día y en la misma jornada para la misma instalación
     const [reservaResults] = await connection.query(
-      `SELECT * FROM TBL_RESERVAS 
+      `SELECT ID_RESERVA, HORA_FECHA, HORA_FIN FROM TBL_RESERVAS 
        WHERE ID_INSTALACION = ? 
+       AND ID_ESTADO_RESERVA != 2
        AND DATE(HORA_FECHA) = DATE(?) 
-       AND TIME(HORA_FECHA) BETWEEN TIME(?) AND TIME(?)`,
-      [ID_INSTALACION, horaFechaYMDHM, horaInicio, horaFin]
+       AND TIME(HORA_FECHA) < TIME(?) 
+       AND TIME(COALESCE(HORA_FIN, DATE_ADD(HORA_FECHA, INTERVAL 1 HOUR))) > TIME(?)`,
+      [ID_INSTALACION, horaFechaYMDHM, horaFinYMDHM, horaFechaYMDHM]
     );
 
     if (reservaResults.length > 0) {
-      return res.status(400).json({ error: "Horario ya reservado" });
+      return res.status(400).json({ error: "El rango horario seleccionado se traslapa con otra reservación existente." });
     }
 
-    // Insertar la reserva si no hay conflicto
     const [insertResult] = await connection.query(
-      "INSERT INTO TBL_RESERVAS (ID_PERSONA, ID_INSTALACION, ID_ESTADO_RESERVA, TIPO_EVENTO, HORA_FECHA) VALUES (?, ?, 3, ?, ?)",
-      [ID_PERSONA, ID_INSTALACION, tipoEvento, horaFechaYMDHM]
+      "INSERT INTO TBL_RESERVAS (ID_PERSONA, ID_INSTALACION, ID_ESTADO_RESERVA, TIPO_EVENTO, HORA_FECHA, HORA_FIN) VALUES (?, ?, 3, ?, ?, ?)",
+      [ID_PERSONA, ID_INSTALACION, tipoEvento, horaFechaYMDHM, horaFinYMDHM]
     );
-    //pasar de formato la fecha de la reservación
-    const horaFechaDMAHMS = moment(horaFechaYMDHM).format("DD-MM-YYYY HH:mm");
+    const horaFechaDMAHMS = `${horaInicioMoment.format("DD-MM-YYYY")} de ${horaInicioHHMM} a ${horaFinHHMM}`;
 
     // Obtener los correos de los administradores
     const [adminEmails] = await mysqlPool.query(
@@ -2605,7 +2631,7 @@ app.post("/nueva_reserva", async (req, res) => {
         <p><strong>Numero de casa:</strong> ${P_CONDOMINIO}</p>
         <p><strong>Instalación:</strong> ${nombreInstalacion}</p>
         <p><strong>Tipo de Evento:</strong> ${tipoEvento}</p>
-        <p><strong>Fecha y Hora:</strong> ${horaFechaDMAHMS}</p>
+        <p><strong>Fecha y Horario:</strong> ${horaFechaDMAHMS}</p>
         <p>Les solicitamos brindar el apoyo necesario para que la nueva reservación se ejecute de manera adecuada.</p>
         <p>Atentamente,</p>
         <p>El equipo de administración de Villas Las Acacias</p>
